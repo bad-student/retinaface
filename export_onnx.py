@@ -26,6 +26,8 @@ def main():
     parser.add_argument('--backbone', type=str, default='mobilenet025', choices=BACKBONES)
     parser.add_argument('--neck', type=str, default='fpn_ssh', choices=NECKS)
     parser.add_argument('--act', type=str, default='relu')
+    parser.add_argument('--landm-loss', type=str, default='smooth_l1')
+    parser.add_argument('--baseline', type=str, default='')
     parser.add_argument('--img-size', type=int, default=640)
     parser.add_argument('--opset', type=int, default=12)
     parser.add_argument('--simplify', action='store_true')
@@ -36,17 +38,19 @@ def main():
     parser.add_argument('--save-json', type=str, default='')
     args = parser.parse_args()
 
+    ckpt = None
     if args.weights:
         ckpt = torch.load(args.weights, map_location='cpu', weights_only=False)
         backbone = ckpt['backbone']
         neck = ckpt['neck']
         act = ckpt['act']
+        landm_loss = ckpt.get('landm_loss', args.landm_loss)
         fpn_ch = ckpt.get('fpn_channels')
         model = RetinaFace(backbone=backbone, neck=neck, act=act, fpn_channels=fpn_ch).eval()
         model.load_state_dict(ckpt['model'])
         onnx_path = str(Path(args.weights).with_suffix('.onnx'))
     else:
-        backbone, neck, act = args.backbone, args.neck, args.act
+        backbone, neck, act, landm_loss = args.backbone, args.neck, args.act, args.landm_loss
         model = RetinaFace(backbone=backbone, neck=neck, act=act).eval()
         onnx_path = f'weights/{backbone}_{neck}_{act}.onnx'
         Path(onnx_path).parent.mkdir(parents=True, exist_ok=True)
@@ -122,6 +126,14 @@ def main():
             'backbone': backbone,
             'neck': neck,
             'act': act,
+            'landm_loss': landm_loss,
+            'fpn_channels': model.fpn_channels,
+            'img_size': ckpt.get('img_size', args.img_size) if ckpt else args.img_size,
+            'epochs': ckpt.get('epochs', ckpt.get('epoch')) if ckpt else None,
+            'batch_size': ckpt.get('batch_size') if ckpt else None,
+            'lr': ckpt.get('lr') if ckpt else None,
+            'seed': ckpt.get('seed') if ckpt else None,
+            'baseline': args.baseline or data.get('baseline', ''),
             'params_m': params_m,
             'flops_g': flops_g,
             'onnx_cpu_ms': cpu_ms,

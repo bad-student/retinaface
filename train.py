@@ -1,13 +1,27 @@
-"""Clean PyTorch 2.4.1 training script for RetinaFace conv-block ablations.
+"""Pure-PyTorch RetinaFace training & single-variable ablation entry point.
+
+One command runs the full transparent ablation pipeline:
+  [0/4] Pre-run variable check card (highlights changed vs locked variables vs --baseline)
+  [1/4] Training (AMP + Cosine LR + TensorBoard + --resume)
+  [2/4] WIDER FACE Val AP evaluation (skip with --skip-eval)
+  [3/4] RepVGG fusion + ONNX export + CPU latency benchmark (skip with --skip-export)
+  [4/4] Automatic 1-vs-1 diff against --baseline + runs/summary.md update
 
 Usage:
-    python3 train.py --backbone mobilenet025 --neck fpn_ssh --act relu --epochs 100 --batch-size 32 --name A1_dsconv
+    # 1. Run baseline
+    python3 train.py --name A1_dsconv --backbone mobilenet025 --neck fpn_ssh --act relu --landm-loss smooth_l1 --epochs 100 --baseline A1_dsconv --note "基准线: DSConv"
+
+    # 2. Change ONLY one variable (e.g. backbone -> repvgg) and auto-compare against A1_dsconv
+    python3 train.py --name A6_repvgg --backbone repvgg --neck fpn_ssh --act relu --landm-loss smooth_l1 --epochs 100 --baseline A1_dsconv --note "只换Backbone: RepVGG"
 """
 
 import argparse
+import json
 import math
-import os
 import random
+import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -21,6 +35,8 @@ from data import Preproc, WiderFaceDetection, detection_collate
 from layers import MultiBoxLoss, PriorBox
 from models import BACKBONES, NECKS, RetinaFace
 
+ROOT = Path(__file__).resolve().parent
+
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -29,8 +45,21 @@ def set_seed(seed: int):
     torch.cuda.manual_seed_all(seed)
 
 
+def _run_py(script: Path, cli_args: list):
+    cmd = [sys.executable, str(script), *cli_args]
+    subprocess.run(cmd, cwd=str(ROOT), check=True)
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description='Train RetinaFace and run automatic eval/export/ablation diff.')
+
+    # Experiment identity & comparison
+    parser.add_argument('--name', type=str, default='exp', help='Experiment name (e.g. A1_dsconv, A6_repvgg)')
+    parser.add_argument('--baseline', type=str, default='A1_dsconv', help='Baseline experiment name to compare against')
+    parser.add_argument('--note', type=str, default='', help='Short note describing what variable this run changes')
+    parser.add_argument('--save-root', type=str, default='runs')
+
+    # Core ablation variables
     parser.add_argument('--backbone', type=str, default='mobilenet025', choices=BACKBONES)
     parser.add_argument('--neck', type=str, default='fpn_ssh', choices=NECKS)
     parser.add_argument('--act', type=str, default='relu', choices=('relu', 'relu6', 'leaky_relu', 'silu', 'gelu'))
@@ -38,7 +67,9 @@ def main():
     parser.add_argument('--fpn-channels', type=int, default=None, help='Default: 64 (lightweight) / 256 (resnet50)')
     parser.add_argument('--pretrained-backbone', action='store_true', help='Use ImageNet weights (resnet50)')
 
+    # Dataset & training hyperparameters (keep locked across ablations)
     parser.add_argument('--train-label', type=str, default='../datasets/widerface/original/train/label.txt')
+    parser.add_argument('--val-images', type=str, default='../datasets/widerface/original/val/images')
     parser.add_argument('--img-size', type=int, default=640)
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--batch-size', type=int, default=32)
@@ -49,16 +80,47 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--no-amp', action='store_true', help='Disable CUDA mixed precision')
     parser.add_argument('--resume', type=str, default='', help='Resume training from a saved checkpoint .pt')
-    parser.add_argument('--name', type=str, default='exp')
-    parser.add_argument('--save-root', type=str, default='runs')
+
+    # Pipeline toggles
+    parser.add_argument('--check-only', action='store_true', help='Only print ablation variable check card and exit')
+    parser.add_argument('--skip-eval', action='store_true', help='Skip WIDER FACE validation after training')
+    parser.add_argument('--skip-export', action='store_true', help='Skip ONNX export & CPU benchmark after training')
     args = parser.parse_args()
+
+    note = args.note or f'{args.backbone} | {args.neck} | {args.act} | {args.landm_loss}'
+    save_root = Path(args.save_root)
+    if not save_root.is_absolute():
+        save_root = ROOT / save_root
+    save_dir = save_root / args.name
+    weights_dir = save_dir / 'weights'
+    metrics_path = save_dir / 'metrics.json'
+
+    # 0. Pre-run ablation variable check card (transparently shows changed vs locked vars)
+    check_args = [
+        '--runs-dir', str(save_root),
+        '--check',
+        '--baseline', args.baseline,
+        '--name', args.name,
+        '--backbone', args.backbone,
+        '--neck', args.neck,
+        '--act', args.act,
+        '--landm-loss', args.landm_loss,
+        '--img-size', str(args.img_size),
+        '--epochs', str(args.epochs),
+        '--batch-size', str(args.batch_size),
+        '--lr', str(args.lr),
+        '--seed', str(args.seed),
+    ]
+    if args.fpn_channels is not None:
+        check_args += ['--fpn-channels', str(args.fpn_channels)]
+    _run_py(ROOT / 'scripts' / 'compare.py', check_args)
+    if args.check_only:
+        return
 
     set_seed(args.seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     use_amp = (device.type == 'cuda') and (not args.no_amp)
 
-    save_dir = Path(args.save_root) / args.name
-    weights_dir = save_dir / 'weights'
     weights_dir.mkdir(parents=True, exist_ok=True)
     writer = SummaryWriter(log_dir=str(save_dir / 'tb'))
 
@@ -70,8 +132,9 @@ def main():
         fpn_channels=args.fpn_channels,
         pretrained_backbone=args.pretrained_backbone,
     ).to(device)
+    fpn_channels = model.fpn_channels
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f'[Model] backbone={args.backbone} | neck={args.neck} | act={args.act} | params={n_params:.3f}M | device={device} | amp={use_amp}')
+    print(f'[Model] backbone={args.backbone} | neck={args.neck} | act={args.act} | landm_loss={args.landm_loss} | params={n_params:.3f}M | device={device} | amp={use_amp}')
 
     # 2. Priors & Loss
     priors = PriorBox(image_size=(args.img_size, args.img_size)).forward().to(device)
@@ -125,6 +188,7 @@ def main():
         print(f'[Resume] Loaded {args.resume} -> continuing from epoch {start_epoch}/{args.epochs} (best_loss={best_loss:.4f})')
 
     t0 = time.time()
+    print(f'\n==================== [1/4] Training {args.name} ====================')
 
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
@@ -178,12 +242,15 @@ def main():
 
         ckpt = {
             'epoch': epoch,
+            'epochs': args.epochs,
             'backbone': args.backbone,
             'neck': args.neck,
             'act': args.act,
             'landm_loss': args.landm_loss,
-            'fpn_channels': model.fpn_channels,
+            'fpn_channels': fpn_channels,
             'img_size': args.img_size,
+            'batch_size': args.batch_size,
+            'lr': args.lr,
             'seed': args.seed,
             'loss': m_tot,
             'best_loss': best_loss,
@@ -198,7 +265,67 @@ def main():
             torch.save(ckpt, weights_dir / 'best.pt')
 
     writer.close()
+    best_pt = weights_dir / 'best.pt'
     print(f'[Done] {args.epochs} epochs in {(time.time() - t0) / 3600:.2f}h | best_loss={best_loss:.4f} | saved to {weights_dir}')
+
+    # Always record full experiment config into metrics.json even if eval/export are skipped
+    meta = json.loads(metrics_path.read_text()) if metrics_path.is_file() else {}
+    meta.update({
+        'name': args.name,
+        'note': note,
+        'backbone': args.backbone,
+        'neck': args.neck,
+        'act': args.act,
+        'landm_loss': args.landm_loss,
+        'fpn_channels': fpn_channels,
+        'img_size': args.img_size,
+        'epochs': args.epochs,
+        'batch_size': args.batch_size,
+        'lr': args.lr,
+        'seed': args.seed,
+        'baseline': args.baseline,
+        'best_loss': round(best_loss, 4),
+    })
+    metrics_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n')
+
+    # Free training memory before running eval / ONNX export subprocesses
+    del model, optimizer, scaler, loader, dataset
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+
+    if not args.skip_eval:
+        print(f'\n==================== [2/4] WIDER FACE Eval {args.name} ====================')
+        txt_dir = ROOT / 'widerface_evaluate' / f'widerface_txt_{args.name}'
+        if txt_dir.exists():
+            shutil.rmtree(txt_dir)
+        _run_py(ROOT / 'eval_widerface.py', [
+            '--weights', str(best_pt),
+            '--val-images', args.val_images,
+            '--save-folder', str(txt_dir),
+            '--img-size', str(args.img_size),
+            '--save-json', str(metrics_path),
+        ])
+
+    if not args.skip_export:
+        print(f'\n==================== [3/4] Export ONNX & Benchmark {args.name} ====================')
+        _run_py(ROOT / 'export_onnx.py', [
+            '--weights', str(best_pt),
+            '--img-size', str(args.img_size),
+            '--landm-loss', args.landm_loss,
+            '--baseline', args.baseline,
+            '--simplify',
+            '--name', args.name,
+            '--note', note,
+            '--save-json', str(metrics_path),
+        ])
+
+    print(f'\n==================== [4/4] Ablation Diff & Summary Table ====================')
+    _run_py(ROOT / 'scripts' / 'compare.py', [
+        '--runs-dir', str(save_root),
+        '--baseline', args.baseline,
+        '--current', args.name,
+        '--out', str(save_root / 'summary.md'),
+    ])
 
 
 if __name__ == '__main__':
