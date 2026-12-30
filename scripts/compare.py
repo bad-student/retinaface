@@ -15,17 +15,32 @@ import argparse
 import csv
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 # Core ablation variables checked first, followed by training hyperparameters
-CORE_VARS = ('backbone', 'neck', 'act', 'landm_loss', 'fpn_channels')
+CORE_VARS = ('backbone', 'neck', 'act', 'landm_loss', 'fpn_channels', 'pretrained_backbone')
 TRAIN_VARS = ('img_size', 'epochs', 'batch_size', 'lr', 'seed')
+# Older metrics.json files predate boolean flags; treat missing values as False when comparing.
+BOOL_DEFAULTS = {'pretrained_backbone': False}
 
 
 def _natural_key(name: str):
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', name)]
+
+
+def _disp_width(text) -> int:
+    """Terminal display width (CJK glyphs occupy two columns)."""
+    return sum(2 if unicodedata.east_asian_width(ch) in 'WF' else 1 for ch in str(text))
+
+
+def _pad(text, width: int, align: str = '<') -> str:
+    """Width-aware padding so the diff table stays aligned with Chinese headers."""
+    text = str(text)
+    gap = ' ' * max(0, width - _disp_width(text))
+    return text + gap if align == '<' else gap + text
 
 
 def fmt(v):
@@ -53,6 +68,9 @@ def describe_var_diff(base_cfg: dict, cur_cfg: dict):
         bv, cv = base_cfg.get(k), cur_cfg.get(k)
         if bv is None and cv is None:
             continue
+        if k in BOOL_DEFAULTS:
+            bv = BOOL_DEFAULTS[k] if bv is None else bool(bv)
+            cv = BOOL_DEFAULTS[k] if cv is None else bool(cv)
         if bv != cv:
             changed_core.append((k, bv, cv))
         else:
@@ -81,9 +99,9 @@ def print_pair_diff(base: dict, cur: dict):
     else:
         print('  [本次变化变量]')
         for k, bv, cv in changed_core:
-            print(f'    * {k:12s}: {fmt(bv)}  --->  {fmt(cv)}')
+            print(f'    * {_pad(k, 20)}: {fmt(bv)}  --->  {fmt(cv)}')
         for k, bv, cv in changed_train:
-            print(f'    * {k:12s}: {fmt(bv)}  --->  {fmt(cv)}   (训练超参)')
+            print(f'    * {_pad(k, 20)}: {fmt(bv)}  --->  {fmt(cv)}   (训练超参)')
 
     if len(changed_core) > 1:
         names = ', '.join(k for k, _, _ in changed_core)
@@ -97,7 +115,7 @@ def print_pair_diff(base: dict, cur: dict):
         print(f'  [已锁死变量] {locked_str}')
 
     print('-' * 72)
-    print(f'  {"指标":<14s} | {bname:>14s} | {cname:>14s} | {"变化 (Δ)":>14s}')
+    print(f'  {_pad("指标", 14)} | {_pad(bname, 14, ">")} | {_pad(cname, 14, ">")} | {_pad("变化 (Δ)", 14, ">")}')
     print('-' * 72)
     metric_specs = [
         ('Easy AP (%)', 'easy', fmt_delta, '%'),
@@ -110,7 +128,7 @@ def print_pair_diff(base: dict, cur: dict):
     for label, key, fn, unit in metric_specs:
         bv, cv = base.get(key), cur.get(key)
         delta = fn(cv, bv, unit)
-        print(f'  {label:<14s} | {fmt(bv):>14s} | {fmt(cv):>14s} | {delta:>14s}')
+        print(f'  {_pad(label, 14)} | {_pad(fmt(bv), 14, ">")} | {_pad(fmt(cv), 14, ">")} | {_pad(delta, 14, ">")}')
     print('=' * 72 + '\n')
 
 
@@ -128,7 +146,7 @@ def print_plan_check(cur_cfg: dict, runs_dir: Path, baseline_name: str):
             print(f'  [模式] 基准实验 {baseline_name} 尚未生成结果，本次全部参数如下：')
         for k in CORE_VARS + TRAIN_VARS:
             if cur_cfg.get(k) is not None:
-                print(f'    * {k:12s}: {fmt(cur_cfg.get(k))}')
+                print(f'    * {_pad(k, 20)}: {fmt(cur_cfg.get(k))}')
         print('=' * 72 + '\n')
         return
 
@@ -139,9 +157,9 @@ def print_plan_check(cur_cfg: dict, runs_dir: Path, baseline_name: str):
     else:
         print('  [本次变化变量]')
         for k, bv, cv in changed_core:
-            print(f'    * {k:12s}: {fmt(bv)}  --->  {fmt(cv)}')
+            print(f'    * {_pad(k, 20)}: {fmt(bv)}  --->  {fmt(cv)}')
         for k, bv, cv in changed_train:
-            print(f'    * {k:12s}: {fmt(bv)}  --->  {fmt(cv)}   (训练超参)')
+            print(f'    * {_pad(k, 20)}: {fmt(bv)}  --->  {fmt(cv)}   (训练超参)')
 
     if len(changed_core) > 1:
         names = ', '.join(k for k, _, _ in changed_core)
@@ -178,6 +196,8 @@ def main():
     parser.add_argument('--act', default=None)
     parser.add_argument('--landm-loss', default=None)
     parser.add_argument('--fpn-channels', type=int, default=None)
+    parser.add_argument('--pretrained-backbone', action='store_true',
+                        help='Whether the backbone is ImageNet-initialised (tracked as an ablation variable)')
     parser.add_argument('--img-size', type=int, default=None)
     parser.add_argument('--epochs', type=int, default=None)
     parser.add_argument('--batch-size', type=int, default=None)
@@ -196,6 +216,7 @@ def main():
             'act': args.act,
             'landm_loss': args.landm_loss,
             'fpn_channels': fpn_ch,
+            'pretrained_backbone': bool(args.pretrained_backbone),
             'img_size': args.img_size,
             'epochs': args.epochs,
             'batch_size': args.batch_size,

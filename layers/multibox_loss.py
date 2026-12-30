@@ -24,6 +24,7 @@ class MultiBoxLoss(nn.Module):
         neg_pos: int = 7,
         variances=(0.1, 0.2),
         landm_loss_type: str = 'smooth_l1',
+        match_min_overlap: float = 0.2,
     ):
         super().__init__()
         self.num_classes = num_classes
@@ -31,6 +32,12 @@ class MultiBoxLoss(nn.Module):
         self.negpos_ratio = neg_pos
         self.variances = variances
         self.landm_loss_type = landm_loss_type
+        # Must stay <= overlap_thresh, see box_utils.match().
+        if match_min_overlap > overlap_thresh:
+            raise ValueError(
+                f'match_min_overlap ({match_min_overlap}) must be <= overlap_thresh ({overlap_thresh})'
+            )
+        self.match_min_overlap = match_min_overlap
 
     def forward(self, predictions, priors: torch.Tensor, targets):
         # Compute loss strictly in FP32 to avoid FP16 AMP overflow in exp/log_sum_exp
@@ -54,7 +61,8 @@ class MultiBoxLoss(nn.Module):
             truths = t[:, :4]
             labels = t[:, -1].long()
             landms = t[:, 4:14]
-            match(self.threshold, truths, priors, self.variances, labels, landms, loc_t, conf_t, landm_t, idx)
+            match(self.threshold, truths, priors, self.variances, labels, landms,
+                  loc_t, conf_t, landm_t, idx, min_overlap=self.match_min_overlap)
 
         # 1. Landmark loss (only on faces that have valid 5-point annotations: conf_t > 0)
         pos1 = conf_t > 0

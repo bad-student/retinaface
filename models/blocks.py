@@ -80,7 +80,11 @@ class DSConv(nn.Module):
 # 3. Standard Residual Bottleneck (ResNet)
 # ---------------------------------------------------------------------------
 class Bottleneck(nn.Module):
-    """1x1 reduce -> 3x3 conv -> 1x1 expand + shortcut -> Act."""
+    """1x1 reduce -> 3x3 conv -> 1x1 expand + shortcut -> Act.
+
+    Reference implementation only: no backbone in this project uses it (the ablations rely on
+    the lightweight blocks below). Kept as a readable baseline for side-by-side study.
+    """
 
     def __init__(self, c1: int, c2: int, s: int = 1, reduction: int = 2, act: str = 'relu'):
         super().__init__()

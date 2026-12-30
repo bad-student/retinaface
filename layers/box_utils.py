@@ -1,17 +1,21 @@
 """Box / 5-landmark encoding, decoding, IoU matching, and NMS utilities (PyTorch 2.x clean)."""
 
+import warnings
+
 import numpy as np
 import torch
+
+try:  # Compiled NMS (a torchvision build is expected to ship with torch); NumPy fallback below.
+    from torchvision.ops import nms as _torchvision_nms
+except Exception:  # missing or binary-incompatible torchvision must not break training
+    _torchvision_nms = None
+
+_warned_nms_fallback = False
 
 
 def point_form(boxes: torch.Tensor) -> torch.Tensor:
     """Convert [cx, cy, w, h] -> [x1, y1, x2, y2]."""
     return torch.cat((boxes[:, :2] - boxes[:, 2:] / 2, boxes[:, :2] + boxes[:, 2:] / 2), dim=1)
-
-
-def center_size(boxes: torch.Tensor) -> torch.Tensor:
-    """Convert [x1, y1, x2, y2] -> [cx, cy, w, h]."""
-    return torch.cat(((boxes[:, 2:] + boxes[:, :2]) / 2, boxes[:, 2:] - boxes[:, :2]), dim=1)
 
 
 def intersect(box_a: torch.Tensor, box_b: torch.Tensor) -> torch.Tensor:
@@ -68,13 +72,18 @@ def decode_landm(pre: torch.Tensor, priors: torch.Tensor, variances=(0.1, 0.2)) 
     return landms.reshape(landms.size(0), 10)
 
 
-def match(threshold, truths, priors, variances, labels, landms, loc_t, conf_t, landm_t, idx):
-    """Match each prior box with the ground truth box of highest IoU."""
+def match(threshold, truths, priors, variances, labels, landms, loc_t, conf_t, landm_t, idx, min_overlap=0.2):
+    """Match each prior box with the ground truth box of highest IoU.
+
+    min_overlap guards the "every GT owns its best prior" rule: a GT whose best prior IoU
+    is <= min_overlap is not force-assigned a positive anchor (it would only teach the model
+    a box/anchor mismatch). Keep it <= threshold, otherwise the rule below contradicts it.
+    """
     overlaps = jaccard(truths, point_form(priors))  # (num_objs, num_priors)
     best_prior_overlap, best_prior_idx = overlaps.max(dim=1)
     best_truth_overlap, best_truth_idx = overlaps.max(dim=0)
 
-    valid_gt = best_prior_overlap > 0.2
+    valid_gt = best_prior_overlap > min_overlap
     best_prior_idx_filt = best_prior_idx[valid_gt]
     if best_prior_idx_filt.numel() == 0:
         loc_t[idx] = 0
@@ -121,3 +130,29 @@ def py_cpu_nms(dets: np.ndarray, thresh: float) -> list:
         inds = np.where(ovr <= thresh)[0]
         order = order[inds + 1]
     return keep
+
+
+def nms(dets: np.ndarray, thresh: float) -> list:
+    """NMS on dets with columns [x1, y1, x2, y2, score]; returns kept indices.
+
+    Prefers the compiled torchvision kernel (orders of magnitude faster over the 3226
+    WIDER FACE val images) and falls back to py_cpu_nms when torchvision is unavailable.
+    The two differ by the historical "+1 pixel" area convention, i.e. IoU is marginally
+    different -- irrelevant across ablations, but do not mix the two within one table.
+    """
+    if len(dets) == 0:
+        return []
+    if _torchvision_nms is not None:
+        boxes = torch.from_numpy(np.ascontiguousarray(dets[:, :4], dtype=np.float32))
+        scores = torch.from_numpy(np.ascontiguousarray(dets[:, 4], dtype=np.float32))
+        return _torchvision_nms(boxes, scores, thresh).tolist()
+    global _warned_nms_fallback
+    if not _warned_nms_fallback:
+        warnings.warn(
+            'torchvision.ops.nms is unavailable; falling back to py_cpu_nms '
+            '(slower and uses +1px IoU convention — do not mix with torchvision results in one table).',
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        _warned_nms_fallback = True
+    return py_cpu_nms(dets, thresh)

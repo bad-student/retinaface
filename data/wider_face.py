@@ -189,6 +189,27 @@ class WiderFaceDetection(Dataset):
                     labels.append([float(x) for x in line.split()])
         if self.imgs_path:
             self.words.append(labels)
+        if len(self.words) != len(self.imgs_path):
+            raise ValueError(f'{txt_path}: {len(self.imgs_path)} image headers but {len(self.words)} annotation blocks')
+
+        # Validate the annotation layout once: landmark supervision silently disappears if the
+        # label file does not use the RetinaFace "4 box + 5*(x y score)" format (>= 18 values)
+        # or if all landmark coordinates are marked missing (-1).
+        self.num_faces = sum(len(w) for w in self.words)
+        self.num_faces_with_landm = sum(
+            1 for w in self.words for row in w if len(row) >= 18 and row[4] >= 0
+        )
+        if self.num_faces == 0:
+            raise ValueError(f'{txt_path}: no face annotations parsed')
+        print(f'[Data] {len(self.imgs_path)} images | {self.num_faces} faces | '
+              f'{self.num_faces_with_landm} with 5-pt landmarks | '
+              f'{self.num_faces - self.num_faces_with_landm} without')
+        if self.num_faces_with_landm == 0:
+            raise ValueError(
+                f'{txt_path}: none of the {self.num_faces} rows carry valid 5-point landmarks. '
+                'The RetinaFace label.txt must store "x y w h" plus 5 x (x y score) per face '
+                '(>= 18 numbers, non-negative landmark coords), otherwise landmark training would be silently disabled.'
+            )
 
     def __len__(self):
         return len(self.imgs_path)
@@ -223,10 +244,12 @@ class WiderFaceDetection(Dataset):
             annotations.append(ann)
 
         if not annotations:
-            target = np.zeros((0, 15), dtype=np.float32)
+            # Keep the aspect ratio: pad to square first, then resize (same as the crop path).
             if self.preproc is not None:
-                img = cv2.resize(img, (self.preproc.img_dim, self.preproc.img_dim))
-            return torch.from_numpy(preprocess_image(img)), target
+                img = _pad_to_square(img, True)
+                img = cv2.resize(img, (self.preproc.img_dim, self.preproc.img_dim),
+                                 interpolation=cv2.INTER_LINEAR)
+            return torch.from_numpy(preprocess_image(img)), np.zeros((0, 15), dtype=np.float32)
 
         target = np.stack(annotations, axis=0)
         if self.preproc is not None:

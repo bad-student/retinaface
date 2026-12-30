@@ -31,6 +31,7 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
+import inference
 from data import Preproc, WiderFaceDetection, detection_collate
 from layers import MultiBoxLoss, PriorBox
 from models import BACKBONES, NECKS, RetinaFace
@@ -38,16 +39,40 @@ from models import BACKBONES, NECKS, RetinaFace
 ROOT = Path(__file__).resolve().parent
 
 
-def set_seed(seed: int):
+def set_seed(seed: int, deterministic: bool = False):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = deterministic
+    torch.backends.cudnn.benchmark = False
+
+
+def _resolve_path(p: str) -> Path:
+    """Resolve a CLI path against the project root so the entry point works from any cwd."""
+    path = Path(p)
+    return path if path.is_absolute() else (ROOT / path).resolve()
 
 
 def _run_py(script: Path, cli_args: list):
     cmd = [sys.executable, str(script), *cli_args]
     subprocess.run(cmd, cwd=str(ROOT), check=True)
+
+
+def run_validation(model, args, device) -> tuple:
+    """Predict the full WIDER FACE val split with the in-memory model -> Easy/Medium/Hard AP."""
+    txt_dir = Path(args.save_dir) / 'val_txt'
+    if txt_dir.is_dir():
+        shutil.rmtree(txt_dir)
+    model.eval()
+    try:
+        inference.predict_widerface_dir(
+            model, args.val_images, str(txt_dir), device,
+            img_size=args.img_size, desc='Val (in-train)',
+        )
+        return inference.evaluate_widerface_ap(txt_dir)
+    finally:
+        model.train()
 
 
 def main():
@@ -79,21 +104,41 @@ def main():
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--no-amp', action='store_true', help='Disable CUDA mixed precision')
+    parser.add_argument('--deterministic', action='store_true',
+                        help='Force deterministic cuDNN kernels (reduces run-to-run variance, slightly slower)')
     parser.add_argument('--resume', type=str, default='', help='Resume training from a saved checkpoint .pt')
+
+    # Model selection (best.pt)
+    parser.add_argument('--val-interval', type=int, default=5,
+                        help='Run WIDER FACE val AP every N epochs and pick best.pt by mean AP '
+                             '(0 = fall back to train loss, i.e. no validation)')
 
     # Pipeline toggles
     parser.add_argument('--check-only', action='store_true', help='Only print ablation variable check card and exit')
-    parser.add_argument('--skip-eval', action='store_true', help='Skip WIDER FACE validation after training')
+    parser.add_argument('--skip-eval', action='store_true',
+                        help='Skip the post-training WIDER FACE eval (in-train --val-interval is unaffected)')
     parser.add_argument('--skip-export', action='store_true', help='Skip ONNX export & CPU benchmark after training')
     args = parser.parse_args()
 
+    # PriorBox computes feature-map sizes with ceil(H/stride) while the backbones downsample with
+    # floor() for some stems (e.g. ConvNeXt 4x4/s4), so non-multiples of 32 silently desync
+    # anchors from predictions and blow up deep inside the loss.
+    if args.img_size <= 0 or args.img_size % 32 != 0:
+        parser.error(f'--img-size must be a positive multiple of 32 (got {args.img_size})')
+
+    # Resolve data / output paths against the project root, not the current working directory.
+    args.train_label = str(_resolve_path(args.train_label))
+    args.val_images = str(_resolve_path(args.val_images))
+    if args.resume:
+        args.resume = str(_resolve_path(args.resume))
+    started_at = time.strftime('%Y-%m-%d %H:%M:%S')
+
     note = args.note or f'{args.backbone} | {args.neck} | {args.act} | {args.landm_loss}'
-    save_root = Path(args.save_root)
-    if not save_root.is_absolute():
-        save_root = ROOT / save_root
+    save_root = _resolve_path(args.save_root)
     save_dir = save_root / args.name
     weights_dir = save_dir / 'weights'
     metrics_path = save_dir / 'metrics.json'
+    args.save_dir = str(save_dir)
 
     # 0. Pre-run ablation variable check card (transparently shows changed vs locked vars)
     check_args = [
@@ -113,11 +158,13 @@ def main():
     ]
     if args.fpn_channels is not None:
         check_args += ['--fpn-channels', str(args.fpn_channels)]
+    if args.pretrained_backbone:
+        check_args.append('--pretrained-backbone')
     _run_py(ROOT / 'scripts' / 'compare.py', check_args)
     if args.check_only:
         return
 
-    set_seed(args.seed)
+    set_seed(args.seed, deterministic=args.deterministic)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     use_amp = (device.type == 'cuda') and (not args.no_amp)
 
@@ -152,7 +199,16 @@ def main():
         drop_last=True,
         persistent_workers=(args.workers > 0),
     )
-    print(f'[Data] {len(dataset)} images | {len(loader)} batches/epoch')
+    print(f'[Loader] {len(loader)} batches/epoch')
+
+    # Model selection strategy: WIDER FACE val AP (comparable across backbones) instead of train
+    # loss (whose scale depends on the backbone's output distribution).
+    val_enabled = args.val_interval > 0
+    if val_enabled and not Path(args.val_images).is_dir():
+        print(f'[Val] WARNING: --val-images not found at {args.val_images}; falling back to train-loss selection')
+        val_enabled = False
+    print(f'[Selection] best.pt = {"val AP (mean of Easy/Medium/Hard)" if val_enabled else "lowest train loss"}'
+          + (f' | validated every {args.val_interval} epochs' if val_enabled else ''))
 
     # 4. Optimizer & Cosine LR with linear warmup
     optimizer = torch.optim.SGD(model.parameters(), lr=args.lr, momentum=0.9, weight_decay=args.weight_decay)
@@ -172,9 +228,10 @@ def main():
     # 5. Resume & Train loop
     start_epoch = 1
     best_loss = float('inf')
+    best_score = -1.0  # best mean val AP (%) seen so far
     global_step = 0
     if args.resume:
-        resume_ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        resume_ckpt = torch.load(args.resume, map_location=device, weights_only=True)
         model.load_state_dict(resume_ckpt['model'])
         if 'optimizer' in resume_ckpt:
             optimizer.load_state_dict(resume_ckpt['optimizer'])
@@ -184,15 +241,26 @@ def main():
             scaler.load_state_dict(resume_ckpt['scaler'])
         start_epoch = int(resume_ckpt.get('epoch', 0)) + 1
         best_loss = float(resume_ckpt.get('best_loss', resume_ckpt.get('loss', float('inf'))))
+        best_score = float(resume_ckpt.get('best_score', -1.0))
         global_step = int(resume_ckpt.get('global_step', 0))
-        print(f'[Resume] Loaded {args.resume} -> continuing from epoch {start_epoch}/{args.epochs} (best_loss={best_loss:.4f})')
+        print(f'[Resume] Loaded {args.resume} -> continuing from epoch {start_epoch}/{args.epochs} '
+              f'(best_loss={best_loss:.4f}, best_val_AP={best_score:.2f})')
+
+    if start_epoch > args.epochs:
+        print(f'[Resume] Checkpoint already reached epoch {start_epoch - 1} >= --epochs {args.epochs}; '
+              f'nothing to train. Raise --epochs or remove {save_dir} to start over.')
+        writer.close()
+        return
 
     t0 = time.time()
     print(f'\n==================== [1/4] Training {args.name} ====================')
 
     for epoch in range(start_epoch, args.epochs + 1):
         model.train()
-        m_loc = m_cls = m_ldm = m_tot = 0.0
+        # Accumulate on-device tensors and sync to the host once per epoch (plus a light
+        # progress refresh) instead of calling .item() four times per step.
+        acc = torch.zeros(4, device=device)
+        n_steps = 0
         pbar = tqdm(loader, desc=f'Epoch {epoch:03d}/{args.epochs:03d}', ncols=110)
 
         for imgs, targets in pbar:
@@ -215,30 +283,43 @@ def main():
                 scheduler.step()
 
             global_step += 1
-            m_loc += loss_l.item()
-            m_cls += loss_c.item()
-            m_ldm += loss_landm.item()
-            m_tot += loss.item()
+            n_steps += 1
+            acc[0] += loss_l.detach()
+            acc[1] += loss_c.detach()
+            acc[2] += loss_landm.detach()
+            acc[3] += loss.detach()
 
-            lr_now = optimizer.param_groups[0]['lr']
-            pbar.set_postfix(
-                loc=f'{loss_l.item():.3f}',
-                cls=f'{loss_c.item():.3f}',
-                ldm=f'{loss_landm.item():.3f}',
-                lr=f'{lr_now:.5f}',
-            )
+            if n_steps % 50 == 0 or n_steps == len(loader):
+                cur_loc, cur_cls, cur_ldm, _ = (acc / n_steps).tolist()
+                pbar.set_postfix(loc=f'{cur_loc:.3f}', cls=f'{cur_cls:.3f}', ldm=f'{cur_ldm:.3f}',
+                                 lr=f'{optimizer.param_groups[0]["lr"]:.5f}')
 
-        nb = max(1, len(loader))
-        m_loc, m_cls, m_ldm, m_tot = m_loc / nb, m_cls / nb, m_ldm / nb, m_tot / nb
+        nb = max(1, n_steps)
+        m_loc, m_cls, m_ldm, m_tot = (acc / nb).tolist()
         writer.add_scalar('train/loss_loc', m_loc, epoch)
         writer.add_scalar('train/loss_cls', m_cls, epoch)
         writer.add_scalar('train/loss_landm', m_ldm, epoch)
         writer.add_scalar('train/loss_total', m_tot, epoch)
         writer.add_scalar('train/lr', optimizer.param_groups[0]['lr'], epoch)
 
-        is_best = m_tot < best_loss
-        if is_best:
-            best_loss = m_tot
+        # Model selection: mean WIDER FACE val AP when validation is on, else the old train loss.
+        val_aps = None
+        if val_enabled:
+            is_best = False
+            if epoch % args.val_interval == 0 or epoch == args.epochs:
+                val_aps = run_validation(model, args, device)
+                val_score = sum(val_aps) / len(val_aps)
+                for subset, ap in zip(('easy', 'medium', 'hard'), val_aps):
+                    writer.add_scalar(f'val/AP_{subset}', ap, epoch)
+                writer.add_scalar('val/AP_mean', val_score, epoch)
+                is_best = val_score > best_score
+                best_score = max(best_score, val_score)
+                print(f'[Val] epoch {epoch}: Easy={val_aps[0]:.2f} Medium={val_aps[1]:.2f} '
+                      f'Hard={val_aps[2]:.2f} mean={val_score:.2f} | best={best_score:.2f}'
+                      f'{" -> best.pt" if is_best else ""}')
+        else:
+            is_best = m_tot < best_loss
+        best_loss = min(best_loss, m_tot)
 
         ckpt = {
             'epoch': epoch,
@@ -254,6 +335,11 @@ def main():
             'seed': args.seed,
             'loss': m_tot,
             'best_loss': best_loss,
+            'best_score': best_score,
+            'val_aps': None if val_aps is None else [round(v, 2) for v in val_aps],
+            'selection': 'val_ap' if val_enabled else 'train_loss',
+            'pretrained_backbone': bool(args.pretrained_backbone),
+            'deterministic': bool(args.deterministic),
             'global_step': global_step,
             'model': model.state_dict(),
             'optimizer': optimizer.state_dict(),
@@ -266,11 +352,12 @@ def main():
 
     writer.close()
     best_pt = weights_dir / 'best.pt'
-    print(f'[Done] {args.epochs} epochs in {(time.time() - t0) / 3600:.2f}h | best_loss={best_loss:.4f} | saved to {weights_dir}')
+    metric = f'best val AP mean={best_score:.2f}' if val_enabled else f'best_loss={best_loss:.4f}'
+    print(f'[Done] {args.epochs} epochs in {(time.time() - t0) / 3600:.2f}h | {metric} | saved to {weights_dir}')
 
-    # Always record full experiment config into metrics.json even if eval/export are skipped
-    meta = json.loads(metrics_path.read_text()) if metrics_path.is_file() else {}
-    meta.update({
+    # Always write a fresh metrics.json (never inherit stale AP / params from an earlier run
+    # of the same --name when --skip-eval or --skip-export is set).
+    meta = {
         'name': args.name,
         'note': note,
         'backbone': args.backbone,
@@ -285,7 +372,13 @@ def main():
         'seed': args.seed,
         'baseline': args.baseline,
         'best_loss': round(best_loss, 4),
-    })
+        'selection': 'val_ap' if val_enabled else 'train_loss',
+        'val_interval': args.val_interval,
+        'val_score': round(best_score, 2) if val_enabled else None,
+        'pretrained_backbone': bool(args.pretrained_backbone),
+        'deterministic': bool(args.deterministic),
+        'started_at': started_at,
+    }
     metrics_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + '\n')
 
     # Free training memory before running eval / ONNX export subprocesses

@@ -40,7 +40,7 @@ def main():
 
     ckpt = None
     if args.weights:
-        ckpt = torch.load(args.weights, map_location='cpu', weights_only=False)
+        ckpt = torch.load(args.weights, map_location='cpu', weights_only=True)
         backbone = ckpt['backbone']
         neck = ckpt['neck']
         act = ckpt['act']
@@ -137,6 +137,9 @@ def main():
             'params_m': params_m,
             'flops_g': flops_g,
             'onnx_cpu_ms': cpu_ms,
+            'onnx_path': onnx_path,
+            'opset': args.opset,
+            'ort_threads': args.threads,
         })
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
