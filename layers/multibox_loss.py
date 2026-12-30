@@ -8,7 +8,8 @@ import torch.nn.functional as F
 from .box_utils import log_sum_exp, match
 
 
-def wing_loss(pred: torch.Tensor, target: torch.Tensor, w: float = 10.0, eps: float = 2.0) -> torch.Tensor:
+def wing_loss(pred: torch.Tensor, target: torch.Tensor, w: float = 1.0, eps: float = 0.2) -> torch.Tensor:
+    """WingLoss tuned for variance-encoded landmark offsets (variances[0]=0.1, typical diff in [0, 3])."""
     c = w - w * math.log(1.0 + w / eps)
     diff = (pred - target).abs()
     loss = torch.where(diff < w, w * torch.log(1.0 + diff / eps), diff - c)
@@ -82,15 +83,16 @@ class MultiBoxLoss(nn.Module):
             loss_l = loc_data.sum() * 0.0
 
         # 3. Online Hard Example Mining (OHEM 7:1 negative-to-positive ratio)
-        batch_conf = conf_data.reshape(-1, self.num_classes)
-        loss_c = log_sum_exp(batch_conf) - batch_conf.gather(1, conf_t_cls.reshape(-1, 1))
-        loss_c = loss_c.reshape(num, num_priors)
-        loss_c[pos] = 0.0
+        with torch.no_grad():
+            batch_conf = conf_data.reshape(-1, self.num_classes)
+            loss_c = log_sum_exp(batch_conf) - batch_conf.gather(1, conf_t_cls.reshape(-1, 1))
+            loss_c = loss_c.reshape(num, num_priors)
+            loss_c[pos] = 0.0
 
-        _, loss_idx = loss_c.sort(dim=1, descending=True)
-        _, idx_rank = loss_idx.sort(dim=1)
-        num_neg = torch.clamp(self.negpos_ratio * num_pos, max=num_priors - 1)
-        neg = idx_rank < num_neg.expand_as(idx_rank)
+            _, loss_idx = loss_c.sort(dim=1, descending=True)
+            _, idx_rank = loss_idx.sort(dim=1)
+            num_neg = torch.clamp(self.negpos_ratio * num_pos, max=num_priors - 1)
+            neg = idx_rank < num_neg.expand_as(idx_rank)
 
         conf_mask = pos | neg
         if conf_mask.any():

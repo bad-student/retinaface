@@ -60,8 +60,14 @@ def _crop(image, boxes, labels, landm, img_dim):
         boxes_t[:, 2:] = np.minimum(boxes_t[:, 2:], roi[2:]) - roi[:2]
 
         landms_t[:, :, :2] = landms_t[:, :, :2] - roi[:2]
-        landms_t[:, :, :2] = np.maximum(landms_t[:, :, :2], np.array([0, 0]))
-        landms_t[:, :, :2] = np.minimum(landms_t[:, :, :2], roi[2:] - roi[:2])
+        roi_wh = roi[2:] - roi[:2]
+        # Drop landmark supervision if any landmark of a labeled face falls outside the crop
+        # instead of clamping it onto the image border (which distorts facial geometry).
+        out_of_bounds = (
+            (landms_t[:, :, 0] < 0) | (landms_t[:, :, 0] > roi_wh[0]) |
+            (landms_t[:, :, 1] < 0) | (landms_t[:, :, 1] > roi_wh[1])
+        ).any(axis=1)
+        labels_t[(labels_t > 0) & out_of_bounds] = -1.0
         landms_t = landms_t.reshape([-1, 10])
 
         # Reject tiny faces (< 16px after resize)

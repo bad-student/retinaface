@@ -26,6 +26,7 @@ TRAIN_LABEL="${TRAIN_LABEL:-../datasets/widerface/original/train/label.txt}"
 VAL_IMAGES="${VAL_IMAGES:-../datasets/widerface/original/val/images}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${ROOT}"
 EXP_DIR="${ROOT}/runs/${NAME}"
 BEST="${EXP_DIR}/weights/best.pt"
 METRICS="${EXP_DIR}/metrics.json"

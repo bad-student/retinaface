@@ -102,12 +102,12 @@ class Bottleneck(nn.Module):
 # Lightweight SE Attention (used optionally inside MBConv / FusedMBConv)
 # ---------------------------------------------------------------------------
 class SEBlock(nn.Module):
-    def __init__(self, c: int, reduction: int = 4):
+    def __init__(self, c: int, reduction: int = 4, act: str = 'relu'):
         super().__init__()
         mid = max(c // reduction, 8)
         self.pool = nn.AdaptiveAvgPool2d(1)
         self.fc1 = nn.Conv2d(c, mid, 1)
-        self.act = nn.ReLU(inplace=True)
+        self.act = make_act(act)
         self.fc2 = nn.Conv2d(mid, c, 1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -130,7 +130,7 @@ class MBConv(nn.Module):
             layers.append(ConvBNAct(c1, mid, k=1, s=1, act=act))
         layers.append(ConvBNAct(mid, mid, k=3, s=s, g=mid, act=act))
         if use_se:
-            layers.append(SEBlock(mid))
+            layers.append(SEBlock(mid, act=act))
         layers.append(ConvBNAct(mid, c2, k=1, s=1, act='none'))  # Linear bottleneck
         self.block = nn.Sequential(*layers)
 
@@ -154,7 +154,7 @@ class FusedMBConv(nn.Module):
         else:
             layers = [ConvBNAct(c1, mid, k=3, s=s, act=act)]
             if use_se:
-                layers.append(SEBlock(mid))
+                layers.append(SEBlock(mid, act=act))
             layers.append(ConvBNAct(mid, c2, k=1, s=1, act='none'))
             self.block = nn.Sequential(*layers)
 
@@ -287,6 +287,7 @@ class RepVGGBlock(nn.Module):
     def reparameterize(self):
         if self.deployed:
             return
+        assert not self.training, 'Call model.eval() before RepVGGBlock.reparameterize()'
         k3, b3 = fuse_conv_bn(self.branch3.conv.weight, self.branch3.bn)
         k1, b1 = fuse_conv_bn(F.pad(self.branch1.conv.weight, [1, 1, 1, 1]), self.branch1.bn)
         k, b = k3 + k1, b3 + b1
@@ -297,7 +298,9 @@ class RepVGGBlock(nn.Module):
             ki, bi = fuse_conv_bn(k_id, self.branch_id)
             k, b = k + ki, b + bi
 
-        self.fused_conv = nn.Conv2d(self.c1, self.c2, kernel_size=3, stride=self.s, padding=1, bias=True).to(k.device)
+        self.fused_conv = nn.Conv2d(
+            self.c1, self.c2, kernel_size=3, stride=self.s, padding=1, bias=True
+        ).to(device=k.device, dtype=k.dtype)
         self.fused_conv.weight.copy_(k)
         self.fused_conv.bias.copy_(b)
         del self.branch3, self.branch1

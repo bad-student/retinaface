@@ -49,15 +49,16 @@ def infer_image(model, img_bgr, img_size: int, device: torch.device, conf_thresh
         ph = (32 - nh % 32) % 32
         pw = (32 - nw % 32) % 32
         resized = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        canvas = np.zeros((nh + ph, nw + pw, 3), dtype=np.uint8)
+        canvas = np.full((nh + ph, nw + pw, 3), (104, 117, 123), dtype=np.uint8)
         canvas[:nh, :nw] = resized
         im_h, im_w = canvas.shape[:2]
         x = torch.from_numpy(preprocess_image(canvas)).unsqueeze(0).to(device)
-        scale_box = np.array([im_w / scale, im_h / scale, im_w / scale, im_h / scale], dtype=np.float32)
+        sx, sy = im_w * (w0 / nw), im_h * (h0 / nh)
+        scale_box = np.array([sx, sy, sx, sy], dtype=np.float32)
     else:
         ph = (32 - h0 % 32) % 32
         pw = (32 - w0 % 32) % 32
-        canvas = np.zeros((h0 + ph, w0 + pw, 3), dtype=np.uint8)
+        canvas = np.full((h0 + ph, w0 + pw, 3), (104, 117, 123), dtype=np.uint8)
         canvas[:h0, :w0] = img_bgr
         im_h, im_w = canvas.shape[:2]
         x = torch.from_numpy(preprocess_image(canvas)).unsqueeze(0).to(device)
@@ -123,7 +124,7 @@ def main():
             f.write(f'{stem}\n{len(dets)}\n')
             for b in dets:
                 x, y, w, h, s = b[0], b[1], b[2] - b[0], b[3] - b[1], b[4]
-                f.write(f'{int(round(x))} {int(round(y))} {int(round(w))} {int(round(h))} {s:.3f}\n')
+                f.write(f'{int(round(x))} {int(round(y))} {int(round(w))} {int(round(h))} {s:.6f}\n')
 
     if not args.skip_eval:
         eval_dir = ROOT / 'widerface_evaluate'

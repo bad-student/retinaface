@@ -136,7 +136,8 @@ def get_preds(pred_dir):
         current_event = dict()
         for imgtxt in event_images:
             imgname, _boxes = read_pred_file(os.path.join(event_dir, imgtxt))
-            current_event[imgname.rstrip('.jpg')] = _boxes
+            key = imgname[:-4] if imgname.endswith('.jpg') else imgname
+            current_event[key] = _boxes
         boxes[event] = current_event
     return boxes
 

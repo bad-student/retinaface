@@ -35,7 +35,7 @@ def main():
     scale = args.img_size / max(h0, w0)
     nh, nw = max(32, int(round(h0 * scale))), max(32, int(round(w0 * scale)))
     ph, pw = (32 - nh % 32) % 32, (32 - nw % 32) % 32
-    canvas = np.zeros((nh + ph, nw + pw, 3), dtype=np.uint8)
+    canvas = np.full((nh + ph, nw + pw, 3), (104, 117, 123), dtype=np.uint8)
     canvas[:nh, :nw] = cv2.resize(img, (nw, nh))
     im_h, im_w = canvas.shape[:2]
 
@@ -44,8 +44,9 @@ def main():
     with torch.no_grad():
         loc, conf, landms = model(x)
 
-    scale_box = np.array([im_w / scale, im_h / scale] * 2, dtype=np.float32)
-    scale_ldm = np.array([im_w / scale, im_h / scale] * 5, dtype=np.float32)
+    sx, sy = im_w * (w0 / nw), im_h * (h0 / nh)
+    scale_box = np.array([sx, sy] * 2, dtype=np.float32)
+    scale_ldm = np.array([sx, sy] * 5, dtype=np.float32)
 
     boxes = decode(loc.squeeze(0), priors).cpu().numpy() * scale_box
     ldms = decode_landm(landms.squeeze(0), priors).cpu().numpy() * scale_ldm
@@ -53,8 +54,12 @@ def main():
 
     inds = np.where(scores > args.conf_thresh)[0]
     boxes, ldms, scores = boxes[inds], ldms[inds], scores[inds]
+    order = scores.argsort()[::-1][:5000]
+    boxes, ldms, scores = boxes[order], ldms[order], scores[order]
     dets = np.hstack((boxes, scores[:, np.newaxis])).astype(np.float32)
     keep = py_cpu_nms(dets, args.nms_thresh)
+    dets[:, 0::2] = np.clip(dets[:, 0::2], 0, w0)
+    dets[:, 1::2] = np.clip(dets[:, 1::2], 0, h0)
 
     vis = img.copy()
     colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (0, 255, 255)]

@@ -8,9 +8,14 @@ Usage:
 import argparse
 import csv
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _natural_key(name: str):
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', name)]
 
 
 def fmt(v):
@@ -42,7 +47,7 @@ def main():
         d.setdefault('name', f.parent.name)
         rows.append(d)
 
-    rows.sort(key=lambda r: (0 if r['name'] == args.baseline else 1, r['name']))
+    rows.sort(key=lambda r: (0 if r['name'] == args.baseline else 1, _natural_key(r['name'])))
     base = next((r for r in rows if r['name'] == args.baseline), rows[0])
 
     headers = [

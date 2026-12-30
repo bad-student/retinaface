@@ -48,6 +48,7 @@ def main():
     parser.add_argument('--workers', type=int, default=8)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--no-amp', action='store_true', help='Disable CUDA mixed precision')
+    parser.add_argument('--resume', type=str, default='', help='Resume training from a saved checkpoint .pt')
     parser.add_argument('--name', type=str, default='exp')
     parser.add_argument('--save-root', type=str, default='runs')
     args = parser.parse_args()
@@ -105,12 +106,27 @@ def main():
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
-    # 5. Train loop
+    # 5. Resume & Train loop
+    start_epoch = 1
     best_loss = float('inf')
-    t0 = time.time()
     global_step = 0
+    if args.resume:
+        resume_ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(resume_ckpt['model'])
+        if 'optimizer' in resume_ckpt:
+            optimizer.load_state_dict(resume_ckpt['optimizer'])
+        if 'scheduler' in resume_ckpt:
+            scheduler.load_state_dict(resume_ckpt['scheduler'])
+        if 'scaler' in resume_ckpt:
+            scaler.load_state_dict(resume_ckpt['scaler'])
+        start_epoch = int(resume_ckpt.get('epoch', 0)) + 1
+        best_loss = float(resume_ckpt.get('best_loss', resume_ckpt.get('loss', float('inf'))))
+        global_step = int(resume_ckpt.get('global_step', 0))
+        print(f'[Resume] Loaded {args.resume} -> continuing from epoch {start_epoch}/{args.epochs} (best_loss={best_loss:.4f})')
 
-    for epoch in range(1, args.epochs + 1):
+    t0 = time.time()
+
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         m_loc = m_cls = m_ldm = m_tot = 0.0
         pbar = tqdm(loader, desc=f'Epoch {epoch:03d}/{args.epochs:03d}', ncols=110)
@@ -127,9 +143,12 @@ def main():
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
+            scale_before = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
-            scheduler.step()
+            # Only step LR scheduler when GradScaler did not skip optimizer.step() due to overflow
+            if (not use_amp) or (scaler.get_scale() >= scale_before):
+                scheduler.step()
 
             global_step += 1
             m_loc += loss_l.item()
@@ -153,19 +172,29 @@ def main():
         writer.add_scalar('train/loss_total', m_tot, epoch)
         writer.add_scalar('train/lr', optimizer.param_groups[0]['lr'], epoch)
 
+        is_best = m_tot < best_loss
+        if is_best:
+            best_loss = m_tot
+
         ckpt = {
             'epoch': epoch,
             'backbone': args.backbone,
             'neck': args.neck,
             'act': args.act,
+            'landm_loss': args.landm_loss,
             'fpn_channels': model.fpn_channels,
             'img_size': args.img_size,
+            'seed': args.seed,
             'loss': m_tot,
+            'best_loss': best_loss,
+            'global_step': global_step,
             'model': model.state_dict(),
+            'optimizer': optimizer.state_dict(),
+            'scheduler': scheduler.state_dict(),
+            'scaler': scaler.state_dict(),
         }
         torch.save(ckpt, weights_dir / 'last.pt')
-        if m_tot < best_loss:
-            best_loss = m_tot
+        if is_best:
             torch.save(ckpt, weights_dir / 'best.pt')
 
     writer.close()

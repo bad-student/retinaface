@@ -96,8 +96,7 @@ def match(threshold, truths, priors, variances, labels, landms, loc_t, conf_t, l
 
 
 def log_sum_exp(x: torch.Tensor) -> torch.Tensor:
-    x_max = x.detach().max()
-    return torch.log(torch.sum(torch.exp(x - x_max), dim=1, keepdim=True)) + x_max
+    return torch.logsumexp(x, dim=1, keepdim=True)
 
 
 def py_cpu_nms(dets: np.ndarray, thresh: float) -> list:

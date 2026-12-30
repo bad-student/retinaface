@@ -9,6 +9,7 @@ Usage:
 """
 
 import argparse
+import copy
 import json
 import time
 from pathlib import Path
@@ -66,9 +67,9 @@ def main():
     else:
         y_ref = y_before
 
-    # Profile Params & FLOPs on the deployed (fused) model
+    # Profile Params & FLOPs on a deepcopy so thop buffers never pollute the exported model
     from thop import profile
-    macs, params = profile(model, inputs=(x,), verbose=False)
+    macs, params = profile(copy.deepcopy(model), inputs=(x,), verbose=False)
     params_m = round(params / 1e6, 3)
     flops_g = round(macs * 2 / 1e9, 3)
     print(f'[Profile] {backbone} + {neck} ({act}) @ {args.img_size} | Params={params_m:.3f}M | FLOPs={flops_g:.3f}G')
@@ -97,6 +98,7 @@ def main():
     opts = ort.SessionOptions()
     if args.threads > 0:
         opts.intra_op_num_threads = args.threads
+    opts.inter_op_num_threads = 1
     sess = ort.InferenceSession(onnx_path, sess_options=opts, providers=['CPUExecutionProvider'])
     inp_name = sess.get_inputs()[0].name
     x_np = x.numpy()
